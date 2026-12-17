@@ -1,0 +1,47 @@
+name: Publish v4.2.0
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release-4.2.0.yml]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 68485f2adfe670d91baf1cdb949313a3df3e3681
+          persist-credentials: false
+      - name: Verify the release file
+        run: |
+          bash -n setup-ssh-key.sh
+          grep -Fx 'VERSION="4.2.0"' setup-ssh-key.sh
+          cp setup-ssh-key.sh setup-ssh-key-v4.2.0.sh
+          echo '0b22b6a420f2a64604e14aa25ead8479150599663bc2d0269f97c8f053f40de4  setup-ssh-key-v4.2.0.sh' > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish script and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v4.2.0 setup-ssh-key-v4.2.0.sh SHA256SUMS \
+            --repo clustev/setup-ssh-key --target 68485f2adfe670d91baf1cdb949313a3df3e3681 \
+            --title 'SSH Key Manager v4.2.0' --notes-file - <<'NOTES'
+          Manage SSH profiles, verify logins and rotate keys from one Bash script.
+
+          ## Highlights
+          - English menus with arrow-key navigation, scrolling and multi-profile export
+          - SSH key management, connection diagnostics and local backup recovery
+          - No local Python dependency
+
+          ## Get started
+          Download both assets into the same directory. Check the SHA-256 digest with `shasum -a 256 -c SHA256SUMS` on macOS or `sha256sum -c SHA256SUMS` on Linux.
+
+          ```bash
+          chmod +x setup-ssh-key-v4.2.0.sh
+          ./setup-ssh-key-v4.2.0.sh --self-test
+          ./setup-ssh-key-v4.2.0.sh
+          ```
+
+          See the [README](https://github.com/clustev/setup-ssh-key/tree/v4.2.0#readme) for requirements and platform limitations.
+          NOTES
