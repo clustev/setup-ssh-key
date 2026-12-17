@@ -1,0 +1,64 @@
+name: Publish Classic 4.3.0 and Swift 1.0.0
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-editions.yml]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: clustev/setup-ssh-key
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the Classic script
+        run: |
+          bash -n setup-ssh-key.sh
+          cp setup-ssh-key.sh setup-ssh-key-v4.3.0.sh
+          echo 'ae1478761d8bfc1fcc64b76faa75cb8885069e94f9b35209b01a6d8fa02ce50f  setup-ssh-key-v4.3.0.sh' > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Verify the prebuilt Mac app and Swift source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' repos/clustev/setup-ssh-key/git/blobs/0bb7570c10cca9c958fc7a83430ce7d3e6b384db > SSH-Key-Manager-1.0.0-arm64.zip
+          gh api -H 'Accept: application/vnd.github.raw+json' repos/clustev/setup-ssh-key/git/blobs/bf271d7c767e8f1440fc0991fb3a2481c763f153 > SSH-Key-Manager-1.0.0-Swift.zip
+          cat > SSH-Key-Manager-1.0.0-SHA256SUMS.txt <<'HASHES'
+          152f6c87a1e726b618bc35ff34ebb26db116a1287b5007b8c034ce0afb976c42  SSH-Key-Manager-1.0.0-Swift.zip
+          52dc8863f4b96bf4aee1eacdc203ae8bf7972f21b5609c46023e1555c96a2d34  SSH-Key-Manager-1.0.0-arm64.zip
+          HASHES
+          sha256sum -c SSH-Key-Manager-1.0.0-SHA256SUMS.txt
+          unzip -q SSH-Key-Manager-1.0.0-Swift.zip
+          diff -qr swift SSH-Key-Manager-Swift
+      - name: Publish both editions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view swift-v1.0.0 >/dev/null 2>&1; then
+            gh release create swift-v1.0.0 SSH-Key-Manager-1.0.0-* --target "$GITHUB_SHA" --latest=false --title 'SSH Key Manager for macOS 1.0.0' --notes-file - <<'NOTES'
+          Native SwiftUI app for Apple Silicon and macOS 13 or later. Includes dedicated keys, Apple Keychain and system SSH agent integration, automation checks and Copy for Codex.
+
+          Download the arm64 ZIP for the app or the Swift ZIP for the standalone source project. Verify the SHA-256 digest before opening. The app is ad hoc signed and has not been notarized by Apple. Gatekeeper may restrict opening it.
+
+          [Build, test and setup guide](https://github.com/clustev/setup-ssh-key/blob/swift-v1.0.0/swift/README.md)
+          NOTES
+          fi
+          if ! gh release view v4.3.0 >/dev/null 2>&1; then
+            gh release create v4.3.0 setup-ssh-key-v4.3.0.sh SHA256SUMS --target "$GITHUB_SHA" --latest --title 'SSH Key Manager Classic 4.3.0' --notes-file - <<'NOTES'
+          Standalone Bash script with automatic dedicated keys, an offline shared-key audit, guided migration and per-server diagnostics.
+
+          Download the script and SHA256SUMS. Verify the checksum, make the script executable and run the offline tests.
+
+          ```bash
+          shasum -a 256 -c SHA256SUMS
+          chmod +x setup-ssh-key-v4.3.0.sh
+          ./setup-ssh-key-v4.3.0.sh --self-test
+          ./setup-ssh-key-v4.3.0.sh
+          ```
+
+          [Looking for the Apple Silicon app?](https://github.com/clustev/setup-ssh-key/releases/tag/swift-v1.0.0)
+          NOTES
+          fi

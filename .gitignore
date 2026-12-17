@@ -1,0 +1,4 @@
+.DS_Store
+swift/cache/
+swift/build/
+swift/test-bin/

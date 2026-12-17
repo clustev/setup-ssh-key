@@ -3,7 +3,7 @@ set -e
 set -o pipefail
 umask 077
 
-VERSION="4.2.0"
+VERSION="4.3.0"
 # Public exit codes: operation, usage, partial, busy, local transaction,
 # dependency, interrupted, terminated. Transport-specific codes stay internal.
 RC_ERROR=1 RC_USAGE=2 RC_PARTIAL=3 RC_BUSY=4 RC_STORE=5 RC_DEP=6 RC_INT=130 RC_TERM=143
@@ -650,6 +650,181 @@ remove_profile() {
     say '✅ Local entry removed. Remote access unchanged.'
 }
 
+
+# Dedicated identities are scoped to a user, host and port.
+dedicated_path() {
+    local dir="$SD/keys" stem candidate suffix=1 i used
+    [[ ! -L "$dir" && ( ! -e "$dir" || ( -d "$dir" && -O "$dir" ) ) ]] || fail "Unsafe directory: $dir"
+    stem=$(printf '%s' "$USERNAME-$HOST-$PORT" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '_' | cut -c1-150)
+    stem="$dir/skm-$stem"
+    candidate="$stem"
+    read_registry
+    while :; do
+        used=0
+        for i in "${REG_KEYS[@]}"; do
+            if [ "$candidate" = "$i" ]; then used=1; break; fi
+        done
+        if [[ "$used" = 0 && ! -e "$candidate" && ! -L "$candidate" && ! -e "$candidate.pub" && ! -L "$candidate.pub" ]]; then break; fi
+        suffix=$((suffix+1)); candidate="$stem-$suffix"
+    done
+    KEY="$candidate"
+    say "Dedicated key: $KEY"
+}
+
+select_add_key() {
+    local i f known=() item
+    if [ "$DEDICATED" = 0 ] && [ -t 0 ] && [ -t 1 ] && [ "$CLI_MODE" = add ]; then
+        ui_choose 'SSH KEY SELECTION' 'Generate a dedicated key (recommended)' 'Select an existing key' 'Use the default key' 'Enter a custom path' || exit 0
+        case "$REPLY" in
+            1) DEDICATED=1 ;;
+            2)
+                read_registry
+                for f in "${REG_KEYS[@]}" "$SD"/* "$SD/keys"/*; do
+                    [[ -f "$f" && ! -L "$f" && "$f" != *[[:cntrl:]]* ]] || continue
+                    head -c 100 "$f" | grep -q 'PRIVATE KEY-----' || continue
+                    for item in "${known[@]}"; do [ "$item" != "$f" ] || continue 2; done
+                    known[${#known[@]}]="$f"
+                done
+                [ "${#known[@]}" -gt 0 ] || fail 'No private keys found. Use a custom path.'
+                ui_choose 'SELECT PRIVATE KEY' "${known[@]}" || exit 0
+                KEY="${known[REPLY-1]}" ;;
+            3) KEY="$SD/id_ed25519" ;;
+            4) prompt 'Private key path' "$default_key"; KEY="$REPLY" ;;
+        esac
+    elif [ "$DEDICATED" = 0 ]; then
+        DEDICATED=1
+    fi
+    if [ "$DEDICATED" = 1 ]; then dedicated_path; fi
+}
+
+# Offline inventory. A missing file never counts as a verified identity.
+inventory_keys() {
+    local i j k fp group total n
+    read_registry
+    n=${#REG_KEYS[@]}
+    IDS=(); FPS=(); COUNTS=(); GROUPS_BY_KEY=(); SHARED=0; UNIQUE=0; UNKNOWN=0
+    for ((i=0;i<n;i++)); do
+        IDS[i]="${REG_USERS[i]}@${REG_HOSTS[i]}:${REG_PORTS[i]}"
+        k="${REG_KEYS[i]}"; fp=""
+        for ((j=0;j<i;j++)); do
+            if [ "$k" = "${REG_KEYS[j]}" ]; then fp="${FPS[j]}"; break; fi
+        done
+        if [ "$j" = "$i" ] && [ -f "$k" ]; then fp=$(key_fingerprint_file "$k" || true); fi
+        [[ "$fp" = SHA256:* ]] || fp=""
+        FPS[i]="$fp"
+        if [ -z "$fp" ]; then UNKNOWN=$((UNKNOWN+1)); fi
+        group="$fp"; [ -n "$group" ] || group="missing:$k"
+        GROUPS_BY_KEY[i]="$group"
+    done
+    for ((i=0;i<n;i++)); do
+        total=0
+        for ((j=0;j<n;j++)); do
+            if [ "${GROUPS_BY_KEY[j]}" = "${GROUPS_BY_KEY[i]}" ]; then total=$((total+1)); fi
+        done
+        COUNTS[i]=$total
+        if [ -n "${FPS[i]}" ] && [ "$total" -gt 1 ]; then SHARED=$((SHARED+1)); fi
+    done
+}
+audit_keys() {
+    local i j n
+    inventory_keys
+    n=${#IDS[@]}
+    say 'SSH KEY AUDIT • Local registry only. No server connections.'
+    for ((i=0;i<n;i++)); do
+        for ((j=0;j<i;j++)); do
+            [ "${GROUPS_BY_KEY[j]}" != "${GROUPS_BY_KEY[i]}" ] || continue 2
+        done
+        if [ -z "${FPS[i]}" ]; then say "UNKNOWN • Missing or unreadable key • ${COUNTS[i]} path reference(s)"
+        else
+            UNIQUE=$((UNIQUE+1))
+            if [ "${COUNTS[i]}" -gt 1 ]; then say "SHARED • ${COUNTS[i]} profiles • ${FPS[i]}"
+            else say "SINGLE PROFILE • ${FPS[i]}"; fi
+        fi
+        for ((j=i;j<n;j++)); do
+            if [ "${GROUPS_BY_KEY[j]}" = "${GROUPS_BY_KEY[i]}" ]; then
+                printf '  %s  %s\n' "${IDS[j]}" "${REG_KEYS[j]}"
+            fi
+        done
+    done
+    say 'A single local reference does not prove that earlier keys were revoked.'
+    say "Profiles: $n | Unique fingerprints: $UNIQUE | Shared profiles: $SHARED | Single: $((n-SHARED-UNKNOWN)) | Unknown: $UNKNOWN"
+}
+
+migrate_keys() {
+    local ORIGINAL=() IDS=() FPS=() COUNTS=() GROUPS_BY_KEY=() SHARED UNIQUE UNKNOWN
+    local i j n count=0 chosen=() labels=() target rc done_count=0 skipped=0 failed=0 ui_start=0
+    [ -t 0 ] && [ -t 1 ] || usage_error 'Migration requires an interactive terminal.'
+    inventory_keys
+    ORIGINAL=("${REG_KEYS[@]}")
+    n=${#IDS[@]}
+    [ "$n" -gt 0 ] || { say 'No saved profiles.'; return 0; }
+    for ((i=0;i<n;i++)); do
+        chosen[i]=" "
+        if [ -n "${FPS[i]}" ] && [ "${COUNTS[i]}" -gt 1 ]; then chosen[i]=x; fi
+    done
+    while :; do
+        labels=('Review selection' 'Select shared profiles' 'Clear selection')
+        count=0
+        for ((i=0;i<n;i++)); do
+            if [ "${chosen[i]}" = x ]; then count=$((count+1)); fi
+            if [ -z "${FPS[i]}" ]; then j=unknown
+            elif [ "${COUNTS[i]}" -gt 1 ]; then j="shared ×${COUNTS[i]}"
+            else j=single; fi
+            labels[i+3]="[${chosen[i]}] ${IDS[i]}  ($j)"
+        done
+        labels[0]="Review selection ($count)"
+        ui_menu 'DEDICATED KEYS • Enter toggles a profile' "${labels[@]}" '← Back'
+        case "$MENU_PICK" in
+            1) if [ "$count" -gt 0 ]; then break; fi ;;
+            2|3) for ((i=0;i<n;i++)); do
+                     chosen[i]=" "
+                     if [[ "$MENU_PICK" = 2 && -n "${FPS[i]}" && "${COUNTS[i]}" -gt 1 ]]; then chosen[i]=x; fi
+                 done ;;
+            *) i=$((MENU_PICK-4))
+               if ((i<0 || i>=n)); then return 0; fi
+               ui_start=$((MENU_PICK-1))
+               if [ "${chosen[i]}" = x ]; then chosen[i]=" "; else chosen[i]=x; fi ;;
+        esac
+    done
+    ui_start=0
+    ui_clear
+    say "MIGRATION PLAN • $count profile(s)"
+    for ((i=0;i<n;i++)); do
+        if [ "${chosen[i]}" = x ]; then printf '  %s  %s\n' "${IDS[i]}" "${FPS[i]:-unknown}"; fi
+    done
+    say "One new key per profile in $SD/keys. Each profile is confirmed separately."
+    say 'Keep a recovery session open. Backups restore local settings only.'
+    say 'Old private keys stay on disk. Remote revocation is optional and separate.'
+    confirm 'Start migration?' || return 0
+    for ((i=0;i<n;i++)); do
+        [ "${chosen[i]}" = x ] || continue
+        target="${IDS[i]}"
+        ui_menu "MIGRATE • $target" 'Check access and migrate' 'Skip this profile' 'Stop migration'
+        case "$MENU_PICK" in 1) ;; 2) skipped=$((skipped+1)); continue ;; *) break ;; esac
+        ui_clear
+        if ! run_manager --check "$target"; then
+            if ! confirm 'Current login unverified. Try another sign-in method?'; then skipped=$((skipped+1)); continue; fi
+        fi
+        rc=0
+        SKM_EXPECTED_PATH="${ORIGINAL[i]}" SKM_EXPECTED_FP="${FPS[i]}" run_manager --new-key "$target" --dedicated || rc=$?
+        case "$rc" in
+            130|143) return "$rc" ;;
+            0) read_registry
+               local changed=0
+               for ((j=0;j<${#REG_KEYS[@]};j++)); do
+                   if [[ "${REG_USERS[j]}@${REG_HOSTS[j]}:${REG_PORTS[j]}" = "$target" && "${REG_KEYS[j]}" != "${ORIGINAL[i]}" ]]; then changed=1; fi
+               done
+               if [ "$changed" = 1 ]; then done_count=$((done_count+1)); else skipped=$((skipped+1)); fi ;;
+            *) failed=$((failed+1)); say "Review $target before retrying. Exit code $rc." ;;
+        esac
+        ui_wait
+    done
+    say 'The audit tracks current local assignments only. Check remote authorizations separately.'
+    say "Verified: $done_count | Skipped: $skipped | Needs review: $failed | Not started: $((count-skipped-failed-done_count))"
+    [ "$failed" = 0 ]
+}
+
+
 ask_add_inputs() {
     HOST="$CLI_HOST"; USERNAME="$CLI_USER"; PORT="$CLI_PORT"; KEY="$CLI_KEY"; ALIAS="$CLI_ALIAS"
     if [ -z "$HOST" ] && [ -t 0 ]; then read -rp 'Server IP or hostname: ' HOST || true; fi
@@ -706,7 +881,7 @@ ask_add_inputs() {
     if [ -z "$PORT" ] && [ -t 0 ]; then read -rp "SSH port [$default_port]: " PORT || exit 1; fi
     PORT=${PORT:-$default_port}
     validate_connection
-    if [ -z "$KEY" ] && [ -t 0 ]; then read -rp "SSH key to install [$default_key]: " KEY || exit 1; fi
+    if [ -z "$KEY" ]; then select_add_key; fi
 
     KEY=${KEY:-$default_key}
     case "$KEY" in "~/"*) KEY="$HOME/${KEY#\~/}" ;; esac
@@ -716,6 +891,14 @@ ask_add_inputs() {
     if [ "$CLI_MODE" = add ]; then
         if [[ "$ADD_CONFIG" =~ ^[Yy]$ ]]; then config_quoted_key >/dev/null; fi
         if [ -n "$old_key" ] && [ ! -f "$old_key" ]; then old_key=""; fi
+        if [ "$DEDICATED" = 1 ] && [ -z "$old_key" ]; then
+            local idx
+            for ((idx=0;idx<${#REG_KEYS[@]};idx++)); do
+                if [[ "${REG_HOSTS[idx]}" = "$HOST" && "${REG_PORTS[idx]}" = "$PORT" && "${REG_USERS[idx]}" = "$USERNAME" && -f "${REG_KEYS[idx]}" ]]; then
+                    old_key="${REG_KEYS[idx]}"; break
+                fi
+            done
+        fi
         if [ -z "$LOGIN_KEY" ] && [ -t 0 ]; then
             read -rp "Key for initial login [${old_key:-$KEY}]: " LOGIN_KEY || exit 1
         fi
@@ -760,7 +943,7 @@ preview_add() {
 
 # The session holds the writer lock for the entire change.
 run_change() (
-    local CLI_MODE=tui CLI_TARGET="" CLI_HOST="" CLI_USER="" CLI_PORT="" CLI_KEY="" CLI_ALIAS="" CLI_LOGIN_KEY=""
+    local DEDICATED=0 CLI_MODE=tui CLI_TARGET="" CLI_HOST="" CLI_USER="" CLI_PORT="" CLI_KEY="" CLI_ALIAS="" CLI_LOGIN_KEY=""
     local HOST="" USERNAME="" PORT="" DEST="" KEY="" ALIAS="" ADD_CONFIG=N LOGIN_KEY="" LOGIN_METHOD=normal
     local CONTROL_PATH="" CONTROL_DIR="" AUTH_AGENT_PID="" AUTH_AGENT_SOCK="" DID_SAVE=0
     local CONFIG="" OLD_FP="" CURRENT_KEY="" MENU_PICK=0 STATUS=""
@@ -1242,6 +1425,9 @@ prepare_new_key() {
     CURRENT_KEY="$LOGIN_KEY"
     OLD_FP=""
     if [ -f "$CURRENT_KEY" ]; then OLD_FP=$(key_fingerprint_file "$CURRENT_KEY" || true); fi
+    if [ "$DEDICATED" = 1 ] && [ -n "${SKM_EXPECTED_PATH:-}" ]; then
+        [[ "$CURRENT_KEY" = "$SKM_EXPECTED_PATH" && "$OLD_FP" = "${SKM_EXPECTED_FP:-}" ]] || fail 'The selected key changed since the audit. Review this profile.'
+    fi
     DEST="$HOST"; ADD_CONFIG=N; CONFIG="$HOME/.ssh/config"
     if [ -n "$ALIAS" ]; then
         validate_alias
@@ -1259,6 +1445,7 @@ prepare_new_key() {
     say "The old key will be kept. A working sign-in method is required."
     choose_login_method
     KEY="$CLI_KEY"
+    if [ "$DEDICATED" = 1 ]; then dedicated_path; fi
     if [ -z "$KEY" ]; then
         say "Enter an existing private key path or a new path to generate a pair."
         read -rp "New key path (Enter — cancel): " KEY || exit 1
@@ -1285,21 +1472,32 @@ prepare_local_key() {
         KEYGEN_LABEL='RSA 3072 (FIPS)'
         say 'Detected FIPS mode. New keys will use RSA 3072.'
     fi
+    if [ "$DEDICATED" = 1 ]; then
+        [[ ! -L "$SD/keys" && ! -e "$KEY" && ! -L "$KEY" && ! -e "$KEY.pub" && ! -L "$KEY.pub" ]] || fail 'Dedicated key path already in use.'
+        mkdir -p "$SD/keys"
+        [ -O "$SD/keys" ] && chmod 700 "$SD/keys" || fail 'Cannot secure key directory.'
+    fi
     [ ! -L "$KEY" ] || fail "Private key is a symlink; choose the original file."
     if [ ! -f "$KEY" ]; then
         [ ! -e "$KEY" ] || fail "Key path exists but is not a regular file."
         [ ! -e "$KEY.pub" ] && [ ! -L "$KEY.pub" ] || fail "Already exists $KEY.pub. Choose another path for the new pair."
         echo
-        say "SSH key not found: $KEY"
-
-        read -rp "Generate a new key $KEYGEN_LABEL? [Y/n]: " CREATE_KEY
-        CREATE_KEY=${CREATE_KEY:-Y}
-
+        if [ "$DEDICATED" = 1 ]; then
+            say "Generating $KEYGEN_LABEL identity at $KEY"
+            CREATE_KEY=Y
+        else
+            read -rp "Generate a new key $KEYGEN_LABEL? [Y/n]: " CREATE_KEY
+            CREATE_KEY=${CREATE_KEY:-Y}
+        fi
         if [[ "$CREATE_KEY" =~ ^[Yy]$ ]]; then
             mkdir -p "$(dirname "$KEY")"
-            read -rp "Generate a key without a passphrase? [Y/n]: " NO_PASS
-            NO_PASS=${NO_PASS:-Y}
-
+            if [ "$DEDICATED" = 1 ]; then
+                read -rp "Generate without a passphrase? [y/N]: " NO_PASS || exit 1
+                NO_PASS=${NO_PASS:-N}
+            else
+                read -rp "Generate a key without a passphrase? [Y/n]: " NO_PASS
+                NO_PASS=${NO_PASS:-Y}
+            fi
             if [[ "$NO_PASS" =~ ^[Yy]$ ]]; then
                 ssh-keygen "${KEYGEN_ARGS[@]}" -f "$KEY" -N ""
             else
@@ -1410,7 +1608,7 @@ authenticate_session() {
 }
 
 install_remote_key() {
-    local REMOTE_OS WINDOWS_PROBE REMOTE_UID KEY_TYPE KEY_DATA KEY_TYPE_ESCAPED KEY_DATA_ESCAPED KEY_COMMENT_ESCAPED install_rc
+    local WINDOWS_PROBE REMOTE_UID KEY_TYPE KEY_DATA KEY_TYPE_ESCAPED KEY_DATA_ESCAPED KEY_COMMENT_ESCAPED install_rc
     say "Detecting operating system..."
 
     REMOTE_OS=$(run_controlled_ssh /bin/sh 2>/dev/null <<'OS_PROBE' || true
@@ -1511,8 +1709,33 @@ save_connection() {
 }
 
 # Each layer runs with errexit enabled. Do not wrap this sequence in an if-list.
+verify_saved_identity() {
+    local host="$HOST" port="$PORT" user="$USERNAME" key="$KEY" LAST_VERIFY_LOG LAST_VERIFY_RC
+    select_registry_target "$USERNAME@$HOST:$PORT" || return 1
+    [ "${REG_KEYS[SELECTED_INDEX]}" = "$KEY" ] || return 1
+    profile_destination "$SELECTED_INDEX" || return 1
+    say "Verifying saved profile $user@$host:$port..."
+    verify_selected_key "$host" "$port" "$user" "$key" "$FINGERPRINT"
+}
+finish_dedicated() {
+    local old keep PROFILE="$USERNAME@$HOST:$PORT"
+    event_log 'Dedicated key verified' "$PROFILE" "$FINGERPRINT"
+    [ "$CLI_MODE" = new-key ] || return 0
+    if [ "$REMOTE_OS" = Windows ]; then say 'Previous key retained. Windows revocation is manual.'; return 0; fi
+    old=$(public_blob "$CURRENT_KEY" || true); keep=$(public_blob "$KEY" || true)
+    if [[ -z "$old" || -z "$keep" || "$old" = "$keep" || -z "$OLD_FP" || "$(key_fingerprint_file "$CURRENT_KEY" || true)" != "$OLD_FP" ]]; then
+        say 'Previous key retained. Cannot verify both key pairs.'; return 0
+    fi
+    say "Previous key $OLD_FP has not been revoked."
+    say 'Revocation affects every client using this key for this remote account.'
+    if confirm "Revoke the previous key on $PROFILE only?"; then
+        verify_saved_identity || fail 'Login unverified. Previous key retained.'
+        revoke_native "$old" "$keep" "$OLD_FP"
+        verify_saved_identity || fail 'Check access immediately using the remote backup.'
+    fi
+}
 add_flow() {
-    local PRIVATE_HASH_BEFORE DERIVED_PUB KEY_COMMENT FINGERPRINT
+    local PRIVATE_HASH_BEFORE DERIVED_PUB KEY_COMMENT FINGERPRINT REMOTE_OS=""
     if [ "$CLI_MODE" = new-key ]; then
         prepare_new_key
     else
@@ -1527,6 +1750,7 @@ add_flow() {
     verify_remote_install
     verify_private_file
     save_connection
+    if [ "$DEDICATED" = 1 ]; then finish_dedicated; fi
 }
 
 # ========== Interactive pseudographic TUI: no dialog/whiptail dependency ==========
@@ -1705,9 +1929,9 @@ ui_task() {
 ui_tools() {
     local action
     while :; do
-        ui_menu 'TOOLS' 'SSH key management' 'Backup and restore' 'Import and export' 'Activity history' '← Back'
+        ui_menu 'TOOLS' 'SSH key management' 'Backup and restore' 'Import and export' 'Activity history' 'Audit shared SSH keys' 'Migrate to dedicated keys' '← Back'
         case "$MENU_PICK" in
-            1) action=--keys ;; 2) action=--backups ;; 3) action=--exchange ;; 4) action=--history ;; *) return 0 ;;
+            1) action=--keys ;; 2) action=--backups ;; 3) action=--exchange ;; 4) action=--history ;; 5) action=--key-audit ;; 6) action=--migrate-keys ;; *) return 0 ;;
         esac
         ui_task "$action"
     done
@@ -1738,12 +1962,12 @@ ui_show_list() {
         i=${ids[MENU_PICK-1]}
         local selected_target="${REG_USERS[i]}@${REG_HOSTS[i]}:${REG_PORTS[i]}"
         local operation=""
-        ui_menu "SERVER • $selected_target" 'Connect via SSH' 'Test SSH key' 'Edit profile and alias' 'Set a new key' 'Rotate key and optionally revoke the old key' 'Diagnostics and report' 'Linux audit' 'Activity history' 'Duplicate profile' 'Delete server' '← Back' 
+        ui_menu "SERVER • $selected_target" 'Connect via SSH' 'Test SSH key' 'Edit profile and alias' 'Set a new key' 'Rotate key and optionally revoke the old key' 'Diagnose connection' 'Linux audit' 'Activity history' 'Duplicate profile' 'Diagnostics and report' 'Delete server' '← Back' 
         case "$MENU_PICK" in
             1) operation=--connect ;; 2) operation=--check ;; 3) operation=--edit ;;
-            4) operation=--new-key ;; 5) operation=--rotate ;; 6) operation=--report ;;
+            4) operation=--new-key ;; 5) operation=--rotate ;; 6) operation=--diagnose ;;
             7) operation=--audit ;; 8) operation=--history ;; 9) operation=--duplicate ;;
-            10) operation=--delete ;; *) continue ;;
+            10) operation=--report ;; 11) operation=--delete ;; *) continue ;;
         esac
         ui_clear
         ui_run_cli "$operation" "$selected_target" || true
@@ -1815,7 +2039,7 @@ Numbers 1–9 are optional shortcuts. Long lists scroll automatically.
 
 SERVERS
   --tui                       Open the main menu (default)
-  --add                       Add a server and install a public key
+  --add                       Add server (dedicated key by default, --key for reuse)
   --list                      List saved profiles
   --find [TEXT]               Search profiles and tags (★ for favorites)
   --connect NAME              Connect via SSH
@@ -1829,11 +2053,16 @@ SERVERS
 
 CHECKS AND TOOLS
   --check [NAME]              Test one or all saved keys
-  --diagnose NAME             Troubleshoot a connection
+  --diagnose NAME             Troubleshoot one connection (Manage servers > Diagnose connection)
   --audit NAME                Inspect Linux SSH settings without changing them
   --dashboard [status|tcp|full|both] [workers] [timeout]
   --report NAME               Run diagnostics and optionally save a redacted report
   --keys                      Manage local keys and the SSH agent
+  --dedicated                 Generate a unique identity in ~/.ssh/keys with --add
+                              or --new-key NAME. Preview with --dry-run.
+  --key-audit                 Group local profiles by SHA-256 fingerprint, offline
+  --migrate-keys              Select profiles and migrate one at a time
+                              with separate confirmation for remote revocation
   --backups                   Compare, restore or roll back local settings
   --exchange                  Open the import and export menu
   --import FILE               Read CSV, TSV, JSON or ~/.ssh/config
@@ -1877,6 +2106,7 @@ parse_args() {
         case "$1" in
             --tui) CLI_MODE=tui ;;
             --add) CLI_MODE=add ;;
+            --dedicated) DEDICATED=1 ;;
             --list) CLI_MODE=list ;;
             --check)
                 CLI_MODE=check
@@ -2107,6 +2337,9 @@ commit_files() {
         disk_file "$n"
         [ "$(digest_file "$REPLY")" = "$a" ] && restore_one "$AFTER/$n" "$REPLY" || store_error "$n"
     done
+    if [ "${DEDICATED:-0}" = 1 ] && [ -n "${FINGERPRINT:-}" ]; then
+        verify_saved_identity || { say 'Saved login failed. Rolling back local files. The new public key may remain on the server.' >&2; exit 3; }
+    fi
     capture "$WORK/end" && cmp -s "$WORK/end/sums" "$AFTER/sums" || store_error 'Final files differ.'
     mv "$PENDING" "$WORK/done" || store_error 'Could not finish writing.'
 }
@@ -2697,7 +2930,7 @@ keys_native() {
             [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || limit=365
             {
                 for f in "${REG_KEYS[@]}"; do printf '%s\n' "$f"; done
-                for f in "$SD"/*; do
+                for f in "$SD"/* "$SD/keys"/*; do
                     [ -f "$f" ] && [ ! -L "$f" ] || continue
                     [[ "$f" != *[[:cntrl:]]* ]] || continue
                     if head -c 100 "$f" | grep -q 'PRIVATE KEY-----'; then printf '%s\n' "$f"; fi
@@ -2828,9 +3061,19 @@ delete_native() {
     start_change; load_profile "$1"
     say "Remove profile $PROFILE"
     other=$(refs_native "$KEY" | grep -Fxv "$PROFILE" || true)
-    say "Other profiles using this key: ${other:-none in registry}"
+    say "Local identity file: $KEY"
+    fp=$(key_fingerprint_file "$KEY" 2>/dev/null || true)
+    say "Key fingerprint: ${fp:-unavailable}"
+    if [ -n "$other" ]; then
+        printf 'Other profiles referencing the same file or fingerprint (%s):\n' "$(awk 'END{print NR}' <<< "$other")"
+        printf '%s\n' "$other" | sed 's/^/  /'
+        say 'These are local settings. Remote access has not been tested.'
+    else
+        say 'No other local profiles reference this key.'
+    fi
+    say 'known_hosts stores server identities. Removing an entry does not revoke your login key.' 
     if [ -n "$ALIAS" ] && confirm "Remove block Host $ALIAS?"; then alias_rm=1; stage_alias_remove "$ALIAS"; fi
-    if confirm 'Forget entry in known_hosts?'; then forget=1; fi
+    if confirm "Forget the server host key for $(hostkey_target) in known_hosts?"; then forget=1; fi
     if confirm 'Revoke the public key on the server?'; then revoke=1; fi
     if confirm 'Permanently delete the local key pair?'; then
         [[ -z "$other" && ! -L "$KEY" && -O "$KEY" && -O "$KEY.pub" && "${KEY%/*}" = "$SD" && "${KEY##*/}" != id_* ]] || fail 'Shared or default key, or nonstandard location.'
@@ -2970,6 +3213,19 @@ self_test() (
     printf '%s\n' '[{"host":"demo","port":22,"user":"u","key":"/test","host":"other"}]' > "$WORK/invalid"
     if json_rows "$WORK/invalid" 2>/dev/null; then exit 1; fi
     say "OK • JSON, CSV and TSV without Python. Bash $BASH_VERSION"
+    local first
+    dedicated_path >/dev/null
+    first="$KEY"
+    mkdir "$SD/keys"
+    : > "$first.pub"
+    dedicated_path >/dev/null
+    [ "$KEY" != "$first" ]
+    ssh-keygen -q -t rsa -b 3072 -N "" -f "$SD/test"
+    cp "$SD/test" "$SD/copy"
+    printf '192.0.2.2\t22\tbob\t%s\t\n192.0.2.3\t22\tcarol\t%s\t\n' "$SD/copy" "$SD/missing" >> "$REGISTRY"
+    "$BASH" "$script" --key-audit > "$WORK/audit"
+    grep -Fq 'Unique fingerprints: 1 | Shared profiles: 2 | Single: 0 | Unknown: 1' "$WORK/audit"
+    say 'OK • dedicated path collision, copied key and missing identity' 
 )
 
 SD="$HOME/.ssh"
@@ -3053,16 +3309,25 @@ log_profile_exit() {
     fi
 }
 main() {
-    local CLI_MODE=tui CLI_TARGET="" CLI_HOST="" CLI_USER="" CLI_PORT="" CLI_KEY="" CLI_ALIAS="" CLI_LOGIN_KEY=""
+    local DEDICATED=0 CLI_MODE=tui CLI_TARGET="" CLI_HOST="" CLI_USER="" CLI_PORT="" CLI_KEY="" CLI_ALIAS="" CLI_LOGIN_KEY=""
     local MENU_PICK=0 STATUS="" SELECTED_INDEX=-1
     local REG_HOSTS=() REG_PORTS=() REG_USERS=() REG_KEYS=() REG_ALIASES=()
+    local IDS=() FPS=() GROUPS_BY_KEY=() COUNTS=() SHARED UNIQUE UNKNOWN
     case "${1:-}" in
+        --key-audit|--migrate-keys)
+            [ "$#" = 1 ] || usage_error "Unexpected arguments for $1"
+            command -v ssh-keygen >/dev/null || return 6
+            if [ "$1" = --key-audit ]; then audit_keys; else migrate_keys; fi
+            return ;;
         --self-test|--find|--connect|--edit|--duplicate|--rotate|--delete|--dashboard|--report|--keys|--backups|--import|--export|--history|--exchange)
             [ "$1" = --self-test ] || check_local_requirements "${1#--}" || return 6
             admin "$@"; return ;;
     esac
     if ! [[ "${SKM_TIMEOUT:-10}" =~ ^([1-9]|[1-5][0-9]|60)$ ]]; then SKM_TIMEOUT=10; fi
     parse_args "$@"
+    if [ "$DEDICATED" = 1 ]; then
+        [[ -z "$CLI_KEY" && ( "$CLI_MODE" = add || "$CLI_MODE" = dry-run || "$CLI_MODE" = new-key ) ]] || usage_error 'Use --dedicated with --add, --dry-run or --new-key and omit --key.'
+    fi
     if [ -e "$PENDING" ]; then
         case "$CLI_MODE" in
             help|dry-run) ;;
